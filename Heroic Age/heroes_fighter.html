@@ -1,0 +1,865 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Heroes of the Ancient World</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { background:#000; display:flex; justify-content:center; align-items:center; height:100vh; overflow:hidden; font-family:'Courier New',monospace; color:#fff; }
+#wrap { position:relative; width:1280px; height:720px; transform-origin:top left; }
+#bg { position:absolute; top:0; left:0; width:100%; height:100%; background-image:url('images/IMG_3235.PNG'); background-size:cover; background-position:center; z-index:0; }
+canvas { position:absolute; top:0; left:0; width:1280px; height:720px; z-index:1; }
+#overlay { position:absolute; top:0; left:0; width:100%; height:100%; display:flex; flex-direction:column; justify-content:center; align-items:center; background:rgba(0,0,0,0.88); z-index:10; }
+.title { font-size:42px; letter-spacing:6px; color:#e8c96a; text-shadow:0 0 20px #e8c96a88; margin-bottom:8px; }
+.subtitle { font-size:11px; letter-spacing:8px; color:#a08040; margin-bottom:40px; }
+.btn { background:#1a1400; border:2px solid #e8c96a; color:#e8c96a; padding:14px 48px; font-family:'Courier New',monospace; font-size:14px; letter-spacing:4px; cursor:pointer; }
+.btn:hover { background:#e8c96a; color:#000; }
+#hint { font-size:10px; color:#555; letter-spacing:1px; margin-top:20px; text-align:center; line-height:2.4; }
+#announce { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); font-size:52px; color:#e8c96a; letter-spacing:8px; text-shadow:0 0 30px #e8c96a; z-index:20; pointer-events:none; opacity:0; transition:opacity 0.3s; white-space:nowrap; }
+#sflash { position:absolute; top:0; left:0; width:100%; height:100%; pointer-events:none; z-index:15; opacity:0; transition:opacity 0.1s; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="bg"></div>
+  <canvas id="c" width="1280" height="720"></canvas>
+  <div id="overlay">
+    <div class="title">HEROES OF THE ANCIENT WORLD</div>
+    <div class="subtitle">PLAINS OF TROY</div>
+    <button class="btn" onclick="startGame()">ENTER THE ARENA</button>
+    <div id="hint">KEYBOARD: J attack · K heavy · S dash · SPACE block<br>TOUCH: tap = attack &nbsp;·&nbsp; swipe forward = heavy &nbsp;·&nbsp; swipe back = dash &nbsp;·&nbsp; two-finger hold = block</div>
+  </div>
+  <div id="announce"></div>
+  <div id="sflash"></div>
+</div>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const W = 1280, H = 720, GND = 600, CHAR_H = 280, CHAR_W = 260;
+const FIGHT_DIST = 180; // tighter engagement range so attacks land
+
+// Walk animation — 20 frames
+const WALK_FRAMES = 20;
+const walkImgs = [];
+
+// Static sprites for other states
+const STATIC_SPRITES = {
+  'Block':      'A-block',
+  'Punch1':     'A-attack1',
+  'Punch2':     'A-attack2',
+  'Punch3':     'A-attack3',
+  'Punch4':     'A-attacka',
+  'Punch5':     'A-attackb',
+  'Punch6':     'A-attackc',
+  'Heavy':      'A-bash',
+  'BackDash':   'A-back',
+  'Hurt':       'A-hit1',
+  'Hurt2':      'A-hit2',
+  'Hurt3':      'A-hit3',
+  'Knockdown':  'A-stun',
+  'HeavyStun':  'A-hit2',
+  'Dead':       'A-dead',
+};
+const staticImgs = {};
+
+const WALK_FPS = 5;
+
+function loadSprites() {
+  const totalStatic = Object.values(STATIC_SPRITES).filter((v,i,a)=>a.indexOf(v)===i).length;
+  const total = WALK_FRAMES + totalStatic;
+  let loaded = 0;
+
+  return new Promise(resolve => {
+    const check = () => { if (++loaded === total) resolve(); };
+
+    for (let i = 1; i <= WALK_FRAMES; i++) {
+      const img = new Image();
+      img.onload = img.onerror = check;
+      img.src = `images/frame_${String(i).padStart(3,'0')}.png`;
+      walkImgs.push(img);
+    }
+
+    const seen = new Set();
+    Object.values(STATIC_SPRITES).forEach(file => {
+      if (seen.has(file)) return; seen.add(file);
+      const img = new Image();
+      img.onload = img.onerror = check;
+      img.src = `images/${file}.png`;
+      staticImgs[file] = img;
+    });
+  });
+}
+
+function spriteFor(animName, walkFrame) {
+  if (animName === 'Idle' || animName === 'MoveLeft' || animName === 'MoveRight') {
+    return walkImgs[walkFrame % WALK_FRAMES] || walkImgs[0];
+  }
+  const file = STATIC_SPRITES[animName];
+  const img = file ? staticImgs[file] : null;
+  if (!img || !img.naturalWidth) return walkImgs[walkFrame % WALK_FRAMES] || walkImgs[0];
+  return img;
+}
+
+// ── Game state ─────────────────────────────────────────────────────────────
+let game = null, particles = [], effects = [];
+let roundNum = 1, pWins = 0, aiWins = 0, gamePhase = 'menu';
+const keys = {};
+document.addEventListener('keydown', e => {
+  if ([' ','j','k','s','a','d'].includes(e.key.toLowerCase())) e.preventDefault();
+  keys[e.key.toLowerCase()] = true;
+});
+document.addEventListener('keyup',   e => { keys[e.key.toLowerCase()] = false; });
+
+// ── Touch controls ──────────────────────────────────────────────────────────
+// Tap                          → attack (j), chains on rapid repeat taps
+// Swipe toward opponent        → heavy (k)
+// Swipe away from opponent     → back dash (s)
+// Two-finger hold              → block (space)
+const SWIPE_THRESHOLD = 40; // px horizontal travel to register as swipe
+let touchStartX = 0, touchStartY = 0, touchStartTime = 0;
+let twoFingerActive = false;
+
+function fireKey(key) {
+  keys[key] = true;
+  keys['_' + key] = false; // ensure edge-detect sees a fresh press
+  setTimeout(() => { keys[key] = false; }, 80);
+}
+
+document.addEventListener('touchstart', e => {
+  if (e.touches.length >= 2) {
+    twoFingerActive = true;
+    keys[' '] = true;
+    return;
+  }
+  twoFingerActive = false;
+  const t = e.touches[0];
+  touchStartX = t.clientX;
+  touchStartY = t.clientY;
+  touchStartTime = Date.now();
+  fireKey('j'); // tap fires attack immediately
+}, { passive: true });
+
+document.addEventListener('touchend', e => {
+  if (e.touches.length === 0) {
+    keys[' '] = false;
+    twoFingerActive = false;
+  }
+  if (twoFingerActive) return;
+
+  const t = e.changedTouches[0];
+  const dx = t.clientX - touchStartX;
+  const dy = t.clientY - touchStartY;
+  const dt = Date.now() - touchStartTime;
+
+  if (Math.abs(dx) > SWIPE_THRESHOLD && Math.abs(dx) > Math.abs(dy) * 1.2 && dt < 400) {
+    // Determine swipe direction relative to which way the player is facing
+    // facing=1 means opponent is to the right; facing=-1 means opponent is to the left
+    const towardOpponent = (game && game.player) ? game.player.facing : 1;
+    const swipeDir = dx > 0 ? 1 : -1;
+    if (swipeDir === towardOpponent) {
+      fireKey('k'); // swiped toward opponent = heavy
+    } else {
+      fireKey('s'); // swiped away from opponent = back dash
+    }
+  }
+  // Pure tap (small movement): attack already fired on touchstart
+}, { passive: true });
+
+// ── Fighter factory — matches template's boolean variables ─────────────────
+function Fighter(x, facing, isPlayer) {
+  return {
+    x, y: GND, facing, isPlayer,
+    hp: 800, maxHp: 800,
+
+    // Animation state machine (mirrors template)
+    anim: 'Idle',
+    animTimer: 0,        // frames remaining in this anim
+    animEnded: false,
+
+    // Template booleans
+    knockedDown: false,
+    floating: false,
+    takingDamage: false,
+    cantTakeDamageInAir: false,
+    takingDamageFromMultiPunches: false,
+    multiPunchesActivated: false,
+    isBlocking: false,
+
+    // Walk animation
+    walkFrame: 0,
+    walkTick: 0,
+    heavyFrame: 0,
+    heavyTick: 0,
+
+    // Physics
+    vy: 0,
+    onFloor: true,
+    knockbackX: 0,
+
+    // Combat
+    hitCooldown: 0,
+    recoveryTimer: 0,
+    dashInvincible: 0,
+    chainStep: 0,
+    chainTimer: 0,
+    chainLocked: false,
+    chainSet: 0,       // 0 = string A (Punch1/2/3), 1 = string B (Punch4/5/6)
+    justDashed: false,
+    jBuffer: false,
+    kBuffer: false,
+    chargeX: 0,
+    chargeStart: 0,
+    chargeImpacted: false,
+    chargeSpeed: 0,
+    abilityCharge: 0,
+    speed: 3,
+
+    // AI state (mirrors template's AIRandomMovement)
+    aiMoveTimer: 0,
+    aiMoveAction: 1,    // 1-3=approach, 4=retreat, 5=jump toward, 6=jump away, 7=block, 8=punch
+    aiPunchTimer: 0,
+    aiPunchAction: 0,
+  };
+}
+
+function startGame() {
+  loadSprites().then(() => {
+    document.getElementById('overlay').style.display = 'none';
+    roundNum = 1; pWins = 0; aiWins = 0;
+    startRound();
+    gamePhase = 'fight';
+    requestAnimationFrame(loop);
+  });
+}
+
+function startRound() {
+  game = {
+    player: Fighter(260, 1, true),
+    ai:     Fighter(W - 260, -1, false),
+    timer: 99 * 60,
+    roundOver: false,
+  };
+  particles = []; effects = [];
+  announce(roundNum === 1 ? 'ROUND 1 · FIGHT!' : roundNum === 2 ? 'ROUND 2 · FIGHT!' : 'FINAL ROUND!');
+}
+
+function announce(txt, dur=1600) {
+  const el = document.getElementById('announce');
+  el.textContent = txt; el.style.opacity = '1';
+  setTimeout(() => el.style.opacity = '0', dur);
+}
+
+// ── Animation helpers (mirrors template's HasAnimationEnded) ───────────────
+const ANIM_DURATION = {
+  'Idle':0, 'MoveLeft':0, 'MoveRight':0, 'Block':0,
+  'Punch1':18, 'Punch2':20, 'Punch3':22,
+  'Punch4':18, 'Punch5':20, 'Punch6':22,
+  'Heavy':60,       // 1 second shield bash hold
+  'BackDash':22,
+  'Hurt':16, 'Hurt2':16, 'Hurt3':16,
+  'Knockdown':60,   // 1 second stun
+  'HeavyStun':60,   // 1 second stun on attacker if blocked
+  'Dead':999,
+};
+
+function setAnim(f, name) {
+  f.anim = name;
+  f.animTimer = ANIM_DURATION[name] || 0;
+  f.animEnded = false;
+}
+
+function isIdle(f) {
+  return f.anim === 'Idle' || f.anim === 'MoveLeft' || f.anim === 'MoveRight';
+}
+
+function animEnded(f) {
+  return ANIM_DURATION[f.anim] > 0 && f.animTimer <= 0;
+}
+
+function isStunned(f) {
+  return f.anim === 'Knockdown' || f.anim === 'HeavyStun';
+}
+
+function updateAnimTimer(f) {
+  if (ANIM_DURATION[f.anim] > 0 && f.animTimer > 0) {
+    f.animTimer--;
+    if (f.animTimer <= 0) {
+      if (f.anim === 'Dead') return;
+
+      // Stun states end → reset
+      if (f.anim === 'Knockdown' || f.anim === 'HeavyStun') {
+        f.chainLocked = false;
+        f.hitCooldown = 0;
+        f.chainStep = 0; f.chainTimer = 0;
+        f.jBuffer = false; f.kBuffer = false;
+        setAnim(f, 'Idle');
+        return;
+      }
+
+      // Heavy ends → return to idle (damage already dealt on press)
+      if (f.anim === 'Heavy') {
+        f.chainStep = 0; f.chainTimer = 0; f.chainLocked = false;
+        f.jBuffer = false; f.kBuffer = false;
+        setAnim(f, 'Idle');
+        return;
+      }
+
+      // Punch ended — check buffers
+      if (f.anim === 'Punch1' || f.anim === 'Punch2' || f.anim === 'Punch3' ||
+          f.anim === 'Punch4' || f.anim === 'Punch5' || f.anim === 'Punch6') {
+        if (f.kBuffer) {
+          f.kBuffer = false; f.jBuffer = false;
+          setAnim(f, 'Heavy');
+          const opp = f.isPlayer ? game.ai : game.player;
+          f.x = opp.x - f.facing * (FIGHT_DIST - 20);
+          dealDamage(opp, f, 'Heavy');
+          return;
+        }
+        if (f.jBuffer && f.chainStep < 3) {
+          f.jBuffer = false;
+          const step = f.chainStep;
+          const strA = ['Punch1','Punch2','Punch3'];
+          const strB = ['Punch4','Punch5','Punch6'];
+          const attackName = (f.chainSet === 0 ? strA : strB)[step];
+          setAnim(f, attackName);
+          const opp = f.isPlayer ? game.ai : game.player;
+          f.x = opp.x - f.facing * (FIGHT_DIST * 0.7);
+          dealDamage(opp, f, attackName);
+          f.chainStep = step + 1;
+          f.chainTimer = 40;
+          if (f.chainStep >= 3) { f.chainSet = 1 - f.chainSet; f.chainStep = 0; f.chainTimer = 0; f.chainLocked = false; }
+          return;
+        }
+        f.chainStep = 0; f.chainTimer = 0; f.chainLocked = false;
+        setAnim(f, 'Idle');
+        return;
+      }
+
+      setAnim(f, 'Idle');
+    }
+  }
+}
+
+// ── Draw ───────────────────────────────────────────────────────────────────
+function drawFighter(f) {
+  const dh = CHAR_H, dw = CHAR_W;
+  const sp = spriteFor(f.anim, f.walkFrame);
+  if (!sp) return;
+
+  ctx.save();
+
+  if (f.anim === 'Knockdown') {
+    // Draw flat on the ground — pivot at ground level, slight tilt
+    const angle = 0.08 * (f.facing === -1 ? -1 : 1);
+    const groundY = GND + 10;
+    ctx.translate(f.x, groundY);
+    ctx.rotate(angle);
+    if (f.facing === -1) ctx.scale(-1, 1);
+    // Draw centered on ground — shifted down so character lies flat
+    ctx.drawImage(sp, -dw / 2, -dh * 0.72, dw, dh);
+  } else {
+    const drawY = f.y - dh;
+    const drawX = f.x - dw / 2;
+    if (f.facing === -1) {
+      ctx.translate(f.x + dw / 2, drawY);
+      ctx.scale(-1, 1);
+      ctx.drawImage(sp, 0, 0, dw, dh);
+    } else {
+      ctx.drawImage(sp, drawX, drawY, dw, dh);
+    }
+  }
+
+  ctx.restore();
+
+  ctx.fillStyle = 'rgba(0,0,0,0.28)';
+  ctx.beginPath();
+  ctx.ellipse(f.x, GND + 10, dw * 0.36, 9, 0, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// ── Combat ─────────────────────────────────────────────────────────────────
+const ATTACK_DMG = { Punch1:8, Punch2:10, Punch3:12, Punch4:9, Punch5:11, Punch6:13, Heavy:35 };
+const ATTACK_NAMES = { Punch1:'STRIKE', Punch2:'SWEEP', Punch3:'THRUST', Punch4:'LUNGE', Punch5:'SLASH', Punch6:'KICK', Heavy:'HEAVY' };
+
+function inRange(a, b) { return Math.abs(a.x - b.x) < FIGHT_DIST; }
+function heavyInRange(a, b) { return Math.abs(a.x - b.x) < FIGHT_DIST + 120; } // heavy has extended range
+
+let hitCycle = 0; // cycles through Hurt, Hurt2, Hurt3
+
+function dealDamage(target, attacker, attackName) {
+  if (target.hitCooldown > 0 || target.anim === 'Dead') return false;
+  if (target.dashInvincible > 0 && attackName !== 'Heavy') return false;
+  if (isStunned(target)) return false;
+  // Player is untouchable during a locked combo
+  if (target.isPlayer && target.chainLocked) return false;
+
+  const blocked = target.isBlocking && !attacker.chainLocked;
+  const dmg = ATTACK_DMG[attackName] || 8;
+  const actual = blocked ? Math.max(1, Math.round(dmg * 0.1)) : dmg;
+  target.hp = Math.max(0, target.hp - actual);
+  // During a chain, extend hitCooldown so every punch in the chain registers
+  target.hitCooldown = attacker.chainLocked ? 8 : 18;
+
+  if (attackName === 'Heavy') {
+    if (blocked) {
+      // Heavy blocked — attacker gets HeavyStun, target pushed back
+      setAnim(attacker, 'HeavyStun');
+      attacker.chainLocked = false;
+      target.knockbackX = attacker.facing * 14;
+    } else {
+      // Heavy lands — target Knockdown, attacker holds Heavy pose for duration
+      setAnim(target, 'Knockdown');
+      // Attacker stays in Heavy anim — it will expire naturally after 60 frames
+      target.knockbackX = attacker.facing * 20;
+      attacker.hitCooldown = 60;
+      attacker.chainStep = 0; attacker.chainTimer = 0; attacker.chainLocked = false;
+    }
+  } else {
+    if (!blocked) {
+      // Match hurt anim to punch: Punch1→Hurt, Punch2→Hurt2, Punch3→Hurt3
+      const hurtMap = { Punch1:'Hurt', Punch2:'Hurt2', Punch3:'Hurt3', Punch4:'Hurt', Punch5:'Hurt2', Punch6:'Hurt3' };
+      const hurtAnim = hurtMap[attackName] || 'Hurt';
+      setAnim(target, hurtAnim);
+      // Extend hurt duration to match the attacker's punch duration so it holds visually
+      const punchDur = { Punch1:18, Punch2:20, Punch3:22, Punch4:18, Punch5:20, Punch6:22 };
+      target.animTimer = punchDur[attackName] || 18;
+      target.knockbackX = attacker.facing * 8;
+    } else {
+      target.knockbackX = attacker.facing * 3;
+    }
+  }
+
+  attacker.abilityCharge = Math.min(100, attacker.abilityCharge + (blocked ? 3 : 14));
+  spawnParticles(target.x, target.y - 120, blocked ? '#e8c96a' : '#ff4040', blocked ? 5 : 14);
+  if (!blocked) flashScreen('#ff150010');
+
+  effects.push({
+    x: target.x, y: target.y - 170,
+    timer: 22,
+    label: blocked
+      ? (attackName === 'Heavy' ? 'PUNISHED!' : 'BLOCKED')
+      : (attackName === 'Heavy' ? 'KNOCKDOWN!' : (ATTACK_NAMES[attackName] || 'HIT')),
+    color: blocked ? '#e8c96a' : (attackName === 'Heavy' ? '#ff9900' : '#ff6060')
+  });
+
+  return !blocked;
+}
+
+// ── Player input ──────────────────────────────────────────────────────────
+function handlePlayer(p) {
+  const opp = game.ai;
+
+  if (isStunned(p) || p.anim === 'Dead') return;
+
+  p.facing = opp.x > p.x ? 1 : -1;
+
+  const attackAnims = ['Punch1','Punch2','Punch3','Punch4','Punch5','Punch6','Heavy','BackDash'];
+
+  // While mid-attack animation — buffer J and K presses, nothing else
+  if (attackAnims.includes(p.anim)) {
+    if (keys['j']) p.jBuffer = true;
+    if (keys['k']) p.kBuffer = true;
+    keys['_j'] = keys['j'];
+    keys['_k'] = keys['k'];
+    return;
+  }
+
+  // Block — works from idle or hurt, not during attacks
+  const wantsBlock = !!keys[' '] && p.recoveryTimer <= 0;
+  if (wantsBlock) {
+    p.isBlocking = true;
+    p.chainStep = 0; p.chainTimer = 0; p.chainLocked = false;
+    p.jBuffer = false; p.kBuffer = false;
+    setAnim(p, 'Block');
+    return;
+  }
+  if (!wantsBlock && p.anim === 'Block') {
+    p.isBlocking = false;
+    setAnim(p, 'Idle');
+    return;
+  }
+  if (p.anim === 'Block') return;
+
+  // Hurt animations — don't interrupt chain, wait them out
+  if (p.anim === 'Hurt' || p.anim === 'Hurt2' || p.anim === 'Hurt3') {
+    if (keys['j']) p.jBuffer = true;
+    if (keys['k']) p.kBuffer = true;
+    return;
+  }
+
+  // Back dash — S key
+  if (keys['s'] && !keys['_s'] && p.hitCooldown <= 0 && !p.chainLocked) {
+    p.isBlocking = false;
+    p.chainStep = 0; p.chainTimer = 0; p.chainLocked = false;
+    p.jBuffer = false; p.kBuffer = false;
+    setAnim(p, 'BackDash');
+    p.knockbackX = -p.facing * 38;
+    p.dashInvincible = 14;
+    p.justDashed = true;
+    keys['_s'] = keys['s']; keys['_j'] = keys['j']; keys['_k'] = keys['k'];
+    return;
+  }
+  keys['_s'] = keys['s'];
+
+  // Attack chain — J key
+  if (keys['j'] && !keys['_j']) {
+    const step = (p.chainTimer > 0 && p.chainStep < 3) ? p.chainStep : 0;
+    const strA = ['Punch1','Punch2','Punch3'];
+    const strB = ['Punch4','Punch5','Punch6'];
+    const attackName = (p.chainSet === 0 ? strA : strB)[step];
+    setAnim(p, attackName);
+    p.x = opp.x - p.facing * (FIGHT_DIST * 0.7);
+    dealDamage(opp, p, attackName);
+    p.chainLocked = true;
+    p.chainStep = step + 1;
+    p.chainTimer = 40;
+    p.jBuffer = false;
+    if (p.chainStep >= 3) { p.chainSet = 1 - p.chainSet; p.chainStep = 0; p.chainTimer = 0; p.chainLocked = false; }
+    keys['_j'] = keys['j'];
+    return;
+  }
+  keys['_j'] = keys['j'];
+
+  // Heavy attack — K key
+  const heavyReady = p.hitCooldown <= 0 || p.justDashed;
+  if (keys['k'] && !keys['_k'] && heavyReady) {
+    p.isBlocking = false;
+    p.chainStep = 0; p.chainTimer = 0;
+    p.chainLocked = true;
+    p.jBuffer = false; p.kBuffer = false;
+    // Step into range
+    p.x = opp.x - p.facing * (FIGHT_DIST - 20);
+    setAnim(p, 'Heavy');
+    dealDamage(opp, p, 'Heavy');
+    p.recoveryTimer = 30;
+    p.justDashed = false;
+    keys['_k'] = keys['k'];
+    return;
+  }
+  keys['_k'] = keys['k'];
+
+  // Block — advances slowly while not being hit
+  if (p.anim === 'Block') {
+    const dist = Math.abs(opp.x - p.x);
+    if (dist > FIGHT_DIST * 0.8) p.x += p.facing * 1.2;
+    return;
+  }
+
+  // Auto-advance — fast, aggressive distance closing
+  if (!inRange(p, opp)) {
+    p.x += p.facing * p.speed * 0.9;
+    if (p.anim === 'Idle') setAnim(p, 'MoveRight');
+  } else {
+    if (p.anim === 'MoveRight' || p.anim === 'MoveLeft') setAnim(p, 'Idle');
+  }
+}
+
+// ── AI logic — directly translated from template's AI mechanics ────────────
+function updateAI(ai, player) {
+  if (!ai.multiPunchesActivated) ai.facing = player.x > ai.x ? 1 : -1;
+  if (ai.anim === 'Dead' || isStunned(ai)) return;
+  // Can't act while player's chain is locked — fully stunned by combo
+  if (player.chainLocked) return;
+
+  const dist = Math.abs(player.x - ai.x);
+  const inFightRange = dist < FIGHT_DIST;
+
+  // ── Block decision — checked every frame independently
+  ai.aiMoveTimer--;
+  if (ai.aiMoveTimer <= 0) {
+    ai.aiMoveTimer = 40 + Math.floor(Math.random() * 30);
+    ai.aiMoveAction = Math.floor(Math.random() * 8) + 1;
+    // 1-4: attack when in range, 5: retreat, 6-7: block, 8: idle
+  }
+
+  // Blocking — runs independently, can interrupt idle
+  if (ai.aiMoveAction === 6 || ai.aiMoveAction === 7) {
+    if (!ai.isBlocking && isIdle(ai)) {
+      ai.isBlocking = true;
+      setAnim(ai, 'Block');
+    }
+  } else {
+    ai.isBlocking = false;
+    if (ai.anim === 'Block') setAnim(ai, 'Idle');
+  }
+
+  // ── Attacks — fire when in range, not blocking, not mid-animation
+  ai.aiPunchTimer--;
+  if (inFightRange && ai.aiPunchTimer <= 0 && isIdle(ai) && !ai.isBlocking && ai.hitCooldown <= 0) {
+    ai.aiPunchTimer = 22; // slightly slower than hitCooldown so attacks register
+    const r = Math.floor(Math.random() * 6) + 1;
+    // 1-4: attack, 5-6: miss (keeps AI beatable)
+    if (r === 1) { setAnim(ai, 'Punch1'); dealDamage(player, ai, 'Punch1'); }
+    else if (r === 2) { setAnim(ai, 'Punch2'); dealDamage(player, ai, 'Punch2'); }
+    else if (r === 3) { setAnim(ai, 'Punch3'); dealDamage(player, ai, 'Punch3'); }
+    else if (r === 4) { ai.x = player.x - ai.facing * (FIGHT_DIST - 20); setAnim(ai, 'Heavy'); dealDamage(player, ai, 'Heavy'); }
+    return;
+  }
+
+  // ── Movement when idle and not blocking
+  if (isIdle(ai) && !ai.isBlocking) {
+    if (!inFightRange) {
+      ai.x += ai.facing * ai.speed * 2.5;
+      setAnim(ai, 'MoveRight');
+    } else if (ai.aiMoveAction === 5) {
+      setAnim(ai, 'BackDash');
+      ai.knockbackX = -ai.facing * 38;
+      ai.dashInvincible = 14;
+    } else {
+      setAnim(ai, 'Idle');
+    }
+  }
+
+  // AI blocking — slowly advance while blocking
+  if (ai.isBlocking && ai.anim === 'Block') {
+    const dist = Math.abs(player.x - ai.x);
+    if (dist > FIGHT_DIST * 0.8) ai.x += ai.facing * 1.2;
+  }
+}
+
+// ── Physics — knockdown system from template ───────────────────────────────
+function updatePhysics(f) {
+  // Knockback
+  if (f.knockbackX !== 0) {
+    f.x += f.knockbackX;
+    f.knockbackX *= 0.72;
+    if (Math.abs(f.knockbackX) < 0.2) f.knockbackX = 0;
+  }
+
+  // Gravity / jump (simplified — template uses platform behavior)
+  if (!f.onFloor) {
+    f.vy += 0.8; // gravity
+    f.y += f.vy;
+    if (f.y >= GND) {
+      f.y = GND;
+      f.vy = 0;
+      f.onFloor = true;
+      if (f.knockedDown && f.floating) {
+        // Landed from knockdown (mirrors template: set Idle, reset booleans)
+        f.floating = false;
+        f.knockedDown = false;
+        f.takingDamage = false;
+        setAnim(f, 'Idle');
+      }
+    }
+  }
+
+  // Knockdown launch (mirrors template: gravity=400, jumpSpeed=340, AddForce)
+  if (f.knockedDown && !f.floating && f.onFloor) {
+    f.vy = -12;
+    f.onFloor = false;
+    f.floating = true;
+  }
+
+  // Hurt animation ends → return to Idle (mirrors template's HasAnimationEnded)
+  if ((f.anim === 'Hurt' || f.anim === 'Hurt2' || f.anim === 'Hurt3') && animEnded(f)) {
+    f.takingDamage = false;
+    setAnim(f, 'Idle');
+  }
+
+  // Clamp to screen
+  f.x = Math.max(60, Math.min(W - 60, f.x));
+}
+
+// ── Prevent overlap (from template's "Avoid players overlapping") ──────────
+function preventOverlap(p, ai) {
+  const sep = p.x - ai.x;
+  if (Math.abs(sep) < 90) {
+    p.x  += sep > 0 ? 2 : -2;
+    ai.x -= sep > 0 ? 2 : -2;
+  }
+}
+
+// ── Update ─────────────────────────────────────────────────────────────────
+function updateFighter(f, isPlayer) {
+  if (f.hitCooldown > 0) f.hitCooldown--;
+  if (f.recoveryTimer > 0) f.recoveryTimer--;
+  if (f.dashInvincible > 0) f.dashInvincible--;
+  if (f.chainTimer > 0) { f.chainTimer--; if (f.chainTimer <= 0) f.chainStep = 0; }
+  updateAnimTimer(f);
+  updatePhysics(f);
+  f.walkTick++;
+  if (f.walkTick >= WALK_FPS) { f.walkTick = 0; f.walkFrame = (f.walkFrame + 1) % WALK_FRAMES; }
+  if (isPlayer) handlePlayer(f);
+}
+
+// ── Particles ──────────────────────────────────────────────────────────────
+function spawnParticles(x, y, color, count) {
+  for (let i = 0; i < count; i++) particles.push({
+    x, y, vx:(Math.random()-0.5)*9, vy:(Math.random()-2)*8,
+    life:35+Math.random()*20, maxLife:55, color, size:2+Math.random()*4
+  });
+}
+let flashTimer = 0;
+function flashScreen(color) {
+  flashTimer = 6; // frames
+  const el = document.getElementById('sflash');
+  el.style.background = color;
+}
+function updateFlash() {
+  const el = document.getElementById('sflash');
+  if (flashTimer > 0) {
+    flashTimer--;
+    el.style.opacity = (flashTimer / 6 * 0.4).toString();
+  } else {
+    el.style.opacity = '0';
+  }
+}
+function updateParticles() {
+  particles = particles.filter(p => p.life > 0);
+  particles.forEach(p => { p.x+=p.vx; p.y+=p.vy; p.vy+=0.4; p.life--; });
+}
+function updateEffects() {
+  effects = effects.filter(e => e.timer > 0);
+  effects.forEach(e => { e.timer--; e.y -= 0.5; });
+}
+function drawParticles() {
+  particles.forEach(p => {
+    ctx.globalAlpha = p.life / p.maxLife;
+    ctx.fillStyle = p.color;
+    ctx.fillRect(Math.round(p.x), Math.round(p.y), Math.round(p.size), Math.round(p.size));
+  });
+  ctx.globalAlpha = 1;
+}
+function drawEffects() {
+  effects.forEach(e => {
+    ctx.globalAlpha = e.timer / 22;
+    ctx.fillStyle = e.color;
+    ctx.font = 'bold 20px Courier New';
+    ctx.textAlign = 'center';
+    ctx.fillText(e.label, e.x, e.y);
+    ctx.globalAlpha = 1; ctx.textAlign = 'left';
+  });
+}
+
+// ── HUD ────────────────────────────────────────────────────────────────────
+function drawHUD(p, ai) {
+  ctx.fillStyle = 'rgba(0,0,0,0.68)';
+  ctx.fillRect(0, 0, W, 72);
+
+  // Player HP
+  ctx.fillStyle='#333'; ctx.fillRect(16,14,460,20);
+  const pPct = p.hp/p.maxHp;
+  ctx.fillStyle = pPct>0.5?'#40c840':pPct>0.25?'#d4c040':'#c83030';
+  ctx.fillRect(16,14,Math.round(460*pPct),20);
+  ctx.fillStyle='#fff'; ctx.font='11px Courier New';
+  ctx.fillText('ACHILLES', 18, 12);
+  if (p.isBlocking) { ctx.fillStyle='#e8c96a'; ctx.fillText('[ BLOCKING ]', 18, 60); }
+  if (p.knockedDown) { ctx.fillStyle='#ff6060'; ctx.fillText('KNOCKED DOWN', 18, 60); }
+
+  // Ability bar
+  ctx.fillStyle='#111'; ctx.fillRect(16,38,200,8);
+  ctx.fillStyle='#4080e0'; ctx.fillRect(16,38,Math.round(200*p.abilityCharge/100),8);
+
+  // Round dots
+  for(let i=0;i<2;i++){ctx.fillStyle=i<pWins?'#e8c96a':'#444';ctx.fillRect(18+i*20,50,16,16);}
+
+  // AI HP
+  ctx.fillStyle='#333'; ctx.fillRect(W-476,14,460,20);
+  const aiPct = ai.hp/ai.maxHp;
+  const aiW = Math.round(460*aiPct);
+  ctx.fillStyle = aiPct>0.5?'#40c840':aiPct>0.25?'#d4c040':'#c83030';
+  ctx.fillRect(W-476+460-aiW,14,aiW,20);
+  ctx.fillStyle='#fff'; ctx.textAlign='right'; ctx.font='11px Courier New';
+  ctx.fillText('ACHILLES II', W-18, 12);
+  if (ai.isBlocking) { ctx.fillStyle='#e8c96a'; ctx.fillText('[ BLOCKING ]', W-18, 60); }
+  ctx.textAlign='left';
+
+  ctx.fillStyle='#111'; ctx.fillRect(W-216,38,200,8);
+  ctx.fillStyle='#4080e0'; ctx.fillRect(W-216,38,Math.round(200*ai.abilityCharge/100),8);
+  for(let i=0;i<2;i++){ctx.fillStyle=i<aiWins?'#e8c96a':'#444';ctx.fillRect(W-34-i*20,50,16,16);}
+
+  // Timer
+  ctx.textAlign='center';
+  ctx.fillStyle='#e8c96a'; ctx.font='bold 30px Courier New';
+  ctx.fillText(Math.ceil(game.timer/60), W/2, 36);
+  ctx.fillStyle='#888'; ctx.font='10px Courier New';
+  ctx.fillText('ROUND '+roundNum, W/2, 52);
+
+  // Chain indicator
+  if (game.player.chainTimer > 0 && game.player.chainStep > 0) {
+    ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(8,H-36,340,28);
+    ctx.fillStyle='#e8c96a'; ctx.font='13px Courier New'; ctx.textAlign='left';
+    const namesA=['STRIKE','SWEEP','THRUST'];
+    const namesB=['LUNGE','SLASH','KICK'];
+    const names = game.player.chainSet === 0 ? namesA : namesB;
+    const done=names.slice(0,game.player.chainStep).join(' → ');
+    const next=game.player.chainStep<3?' → '+names[game.player.chainStep]:' ✓';
+    ctx.fillText(done+next, 14, H-16);
+  }
+
+  // Current animation state (helpful for debugging)
+  ctx.textAlign='left'; ctx.fillStyle='rgba(255,255,255,0.3)'; ctx.font='9px Courier New';
+  ctx.fillText(game.player.anim, 16, H-6);
+  ctx.textAlign='right'; ctx.fillText(game.ai.anim, W-16, H-6); ctx.textAlign='left';
+}
+
+// ── Round end ──────────────────────────────────────────────────────────────
+function checkRoundEnd() {
+  if (game.roundOver) return;
+  const pDead = game.player.hp <= 0, aiDead = game.ai.hp <= 0, tout = game.timer <= 0;
+  if (!pDead && !aiDead && !tout) return;
+  game.roundOver = true;
+  let w = '';
+  if (pDead && !aiDead) { aiWins++; w='ACHILLES II WINS'; }
+  else if (aiDead && !pDead) { pWins++; w='ACHILLES WINS'; }
+  else { if (game.player.hp > game.ai.hp) { pWins++; w='ACHILLES WINS (TIME)'; } else { aiWins++; w='ACHILLES II WINS (TIME)'; } }
+  if (pDead) setAnim(game.player, 'Dead');
+  if (aiDead) setAnim(game.ai, 'Dead');
+  announce(w, 2400);
+  setTimeout(() => {
+    if (pWins >= 2 || aiWins >= 2 || roundNum >= 3) showGameOver(pWins >= 2);
+    else { roundNum++; startRound(); }
+  }, 2800);
+}
+
+function showGameOver(won) {
+  gamePhase = 'over';
+  const ov = document.getElementById('overlay');
+  ov.style.display = 'flex';
+  ov.innerHTML = `<div class="title" style="color:${won?'#e8c96a':'#e06060'}">${won?'VICTORY!':'DEFEATED'}</div>
+  <div style="font-size:12px;letter-spacing:4px;color:#888;margin-bottom:24px">${won?'ACHILLES STANDS ETERNAL':'THE GODS ARE DISPLEASED'}</div>
+  <div style="font-size:32px;color:#e8c96a;margin-bottom:24px;letter-spacing:6px">${pWins} — ${aiWins}</div>
+  <button class="btn" onclick="location.reload()">FIGHT AGAIN</button>`;
+}
+
+// ── Main loop ──────────────────────────────────────────────────────────────
+function loop() {
+  if (gamePhase !== 'fight') return;
+  requestAnimationFrame(loop);
+  ctx.clearRect(0, 0, W, H);
+
+  if (!game.roundOver && game.timer > 0) {
+    game.timer--;
+    updateFighter(game.player, true);
+    updateAI(game.ai, game.player);
+    updateFighter(game.ai, false);
+    preventOverlap(game.player, game.ai);
+    updateParticles();
+    updateEffects();
+    updateFlash();
+    checkRoundEnd();
+  }
+
+  drawFighter(game.ai);
+  drawFighter(game.player);
+  drawEffects();
+  drawParticles();
+  drawHUD(game.player, game.ai);
+}
+
+// ── Viewport scaling — fits 1280×720 to any screen ─────────────────────────
+function scaleToFit() {
+  const scale = Math.min(window.innerWidth / 1280, window.innerHeight / 720);
+  const wrap = document.getElementById('wrap');
+  wrap.style.transform = `scale(${scale})`;
+  wrap.style.position = 'absolute';
+  wrap.style.left = Math.round((window.innerWidth  - 1280 * scale) / 2) + 'px';
+  wrap.style.top  = Math.round((window.innerHeight - 720  * scale) / 2) + 'px';
+}
+scaleToFit();
+window.addEventListener('resize', scaleToFit);
+</script>
+</body>
+</html>
